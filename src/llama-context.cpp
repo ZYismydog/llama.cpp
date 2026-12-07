@@ -3237,6 +3237,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    } else {
+        ggml_backend_synchronize(backend);
     }
 
     // group consecutive experts and copy them together

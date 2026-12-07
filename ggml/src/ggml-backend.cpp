@@ -60,7 +60,23 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
     ggml_backend_buft_alloc_buffer_n_plan_t plan;
 
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    const size_t max_size  = ggml_backend_buft_get_max_size(buft);
+    size_t max_size = ggml_backend_buft_get_max_size(buft);
+#ifdef _WIN32
+    // On Windows WDDM, sub-chunk large non-CPU pinned host allocations into 1 GiB pieces only when
+    // total tensor bytes exceed the 50% RAM WDDM limit, so smaller models keep 4 GiB chunks while
+    // oversized models can pin right up to the safe WDDM budget
+    if (ggml_backend_buft_is_host(buft) && buft != ggml_backend_cpu_buffer_type() && max_size > 1024ull*1024*1024) {
+        size_t raw_total = 0;
+        for (int i = 0; i < n_tensors; ++i) {
+            raw_total += ggml_backend_buft_get_alloc_size(buft, tensors[i]);
+        }
+        MEMORYSTATUSEX st = {};
+        st.dwLength = sizeof(st);
+        if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0 && raw_total > (size_t) (st.ullTotalPhys / 2)) {
+            max_size = 1024ull*1024*1024;
+        }
+    }
+#endif
 
     size_t cur_buf_size = 0;
     int    first        = 0;
@@ -94,11 +110,71 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
 static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
     const ggml_backend_buft_alloc_buffer_n_plan_t plan = ggml_backend_buft_alloc_buffer_n_plan(buft, tensors, n_tensors);
 
+    std::vector<bool> use_pinned(plan.size(), true);
+#ifdef _WIN32
+    size_t total_planned = 0;
+    for (const auto & item : plan) {
+        total_planned += item.size;
+    }
+    static const bool smart_pin = []() {
+        const char * env = getenv("LLAMA_WDDM_SMART_PIN");
+        return env == nullptr || *env == '\0' || atoi(env) != 0;
+    }();
+    if (smart_pin && plan.size() > 1 && ggml_backend_buft_is_host(buft) &&
+            buft != ggml_backend_cpu_buffer_type()) {
+        MEMORYSTATUSEX st = {};
+        st.dwLength = sizeof(st);
+        if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
+            const size_t wddm_half = (size_t) (st.ullTotalPhys / 2);
+            if (total_planned > wddm_half) {
+                size_t reserve_mib = 2560;
+                if (const char * env_res = getenv("LLAMA_WDDM_RESERVE_MIB")) {
+                    if (*env_res != '\0') {
+                        const long long val = atoll(env_res);
+                        if (val >= 0) {
+                            reserve_mib = (size_t) val;
+                        }
+                    }
+                }
+                const size_t reserve_bytes = reserve_mib * 1024ull * 1024ull;
+                const size_t wddm_budget = wddm_half > reserve_bytes ? (wddm_half - reserve_bytes) : 0;
+                const size_t ram_cushion = 3072ull * 1024ull * 1024ull;
+                const size_t avail_budget = st.ullAvailPhys > ram_cushion ? (size_t) (st.ullAvailPhys - ram_cushion) : 0;
+                const size_t pinned_budget = std::min(wddm_budget, avail_budget);
+
+                std::fill(use_pinned.begin(), use_pinned.end(), false);
+                size_t pinned_planned = 0;
+                // Pin the tail chunk first (e.g. MTP draft block blk.40 + top trunk layers), then fill forward
+                const size_t tail_idx = plan.size() - 1;
+                if (pinned_planned + plan[tail_idx].size <= pinned_budget) {
+                    use_pinned[tail_idx] = true;
+                    pinned_planned += plan[tail_idx].size;
+                }
+                for (size_t idx = 0; idx < plan.size(); ++idx) {
+                    if (!use_pinned[idx] && pinned_planned + plan[idx].size <= pinned_budget) {
+                        use_pinned[idx] = true;
+                        pinned_planned += plan[idx].size;
+                    }
+                }
+                GGML_LOG_INFO("%s: WDDM smart host pinning: %.2f / %.2f GiB pinned in %s (budget %.2f GiB, reserve %zu MiB)\n",
+                    __func__, pinned_planned / 1024.0 / 1024.0 / 1024.0, total_planned / 1024.0 / 1024.0 / 1024.0,
+                    ggml_backend_buft_name(buft), pinned_budget / 1024.0 / 1024.0 / 1024.0, reserve_mib);
+            }
+        }
+    }
+#endif
+
     std::vector<ggml_backend_buffer_t> buffers;
     buffers.reserve(plan.size());
 
-    for (const ggml_backend_buft_alloc_buffer_n_plan_item & item : plan) {
-        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, item.size);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    for (size_t p_idx = 0; p_idx < plan.size(); ++p_idx) {
+        const ggml_backend_buft_alloc_buffer_n_plan_item & item = plan[p_idx];
+        ggml_backend_buffer_type_t target_buft = use_pinned[p_idx] ? buft : cpu_buft;
+        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(target_buft, item.size);
+        if (buffer != NULL && use_pinned[p_idx] && ggml_backend_buffer_get_type(buffer) != buft) {
+            std::fill(use_pinned.begin() + p_idx, use_pinned.end(), false);
+        }
         if (buffer == NULL) {
             GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(buft), item.size);
             for (ggml_backend_buffer_t b : buffers) {
@@ -2193,16 +2269,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input)) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        }
+        if (sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+            return false;
+        }
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_backend_synchronize(split_backend);
-    }
-
-    if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
-        sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
-        return false;
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
